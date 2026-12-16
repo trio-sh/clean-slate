@@ -2,15 +2,19 @@
 import Stripe from 'stripe';
 
 // Keys from .env
-const PUBLISHABLE_KEY = 'pk_live_51Stc4lRfPPNSyjKgYRfzsFr5nRlv63lyFCkkT1K00A0tZh7GPFJtutz0k6XFDkXhwAX08IHU9AK8Zg1KJxMDP9S900LOrlKAlW';
-const SECRET_KEY = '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';
+const PUBLISHABLE_KEY = process.env.VITE_STRIPE_PUBLISHABLE_KEY || '';
+const SECRET_KEY = process.env.STRIPE_PLATFORM_SECRET_KEY || '';
+if (!SECRET_KEY) {
+  console.error('Missing STRIPE_PLATFORM_SECRET_KEY. Export it in your shell first (never hardcode keys).');
+  process.exit(1);
+}
 
 async function testKeys() {
   console.log('🔍 Testing Stripe Keys...\n');
 
   // Test Publishable Key
   console.log('📋 Publishable Key:');
-  console.log('   ' + PUBLISHABLE_KEY);
+  console.log('   (not printed)');
 
   if (PUBLISHABLE_KEY.startsWith('pk_live_')) {
     console.log('   ✅ Format: Valid (Live mode)');
@@ -21,7 +25,7 @@ async function testKeys() {
   }
 
   console.log('\n📋 Secret Key:');
-  console.log('   ' + SECRET_KEY.substring(0, 20) + '...' + SECRET_KEY.substring(SECRET_KEY.length - 6));
+  console.log('   (not printed)');
 
   if (SECRET_KEY.startsWith('sk_live_')) {
     console.log('   ✅ Format: Valid (Live mode)');

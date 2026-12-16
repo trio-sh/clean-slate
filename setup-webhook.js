@@ -1,7 +1,12 @@
 // Script to create and configure Stripe webhook endpoint
 import Stripe from 'stripe';
 
-const stripe = new Stripe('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');
+if (!process.env.STRIPE_PLATFORM_SECRET_KEY) {
+  console.error('Missing STRIPE_PLATFORM_SECRET_KEY. Export it in your shell first (never hardcode keys).');
+  process.exit(1);
+}
+
+const stripe = new Stripe(process.env.STRIPE_PLATFORM_SECRET_KEY);
 
 const WEBHOOK_URL = 'https://amanicleaners.com/api/stripe-webhook';
 
@@ -65,6 +70,7 @@ async function setupWebhook() {
     const webhook = await stripe.webhookEndpoints.create({
       url: WEBHOOK_URL,
       enabled_events: WEBHOOK_EVENTS,
+      connect: true, // listen to events on connected accounts (Amani's payments)
       api_version: '2024-12-18.acacia', // Latest API version
     });
 
