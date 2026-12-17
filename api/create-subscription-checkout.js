@@ -1,7 +1,12 @@
 // Vercel Serverless Function for Creating Stripe Subscription Checkout Sessions with Connect
 import Stripe from 'stripe';
+import { createClient } from '@supabase/supabase-js';
 
 const stripe = new Stripe(process.env.STRIPE_PLATFORM_SECRET_KEY);
+const supabase = createClient(
+  process.env.VITE_SUPABASE_URL,
+  process.env.VITE_SUPABASE_ANON_KEY
+);
 
 export default async function handler(req, res) {
   // Only allow POST requests
@@ -10,7 +15,7 @@ export default async function handler(req, res) {
   }
 
   try {
-    const {
+    let {
       planId,
       planName,
       price,
@@ -34,9 +39,44 @@ export default async function handler(req, res) {
       });
     }
 
+    // Never trust the price/name sent by the browser: use the plan stored in the database.
+    let dbPlan = null;
+    try {
+      const { data } = await supabase
+        .from('subscription_plans')
+        .select('name, price, billing_interval, stripe_price_id, is_active')
+        .eq('id', planId)
+        .maybeSingle();
+      dbPlan = data;
+    } catch (e) {
+      console.error('Plan lookup failed:', e);
+    }
+    if (dbPlan) {
+      if (dbPlan.is_active === false) {
+        return res.status(400).json({ error: 'This plan is not available' });
+      }
+      planName = dbPlan.name;
+      price = Number(dbPlan.price);
+      interval = dbPlan.billing_interval || interval;
+    }
+
+    // Plans synced from Stripe already have a price: use it as is (no duplicate products)
+    let stripePrice = null;
+    if (dbPlan?.stripe_price_id) {
+      try {
+        const existing = await stripe.prices.retrieve(dbPlan.stripe_price_id, {
+          stripeAccount: process.env.STRIPE_CONNECTED_ACCOUNT_ID,
+        });
+        if (existing.active) stripePrice = existing;
+      } catch (e) {
+        // Stale id (e.g. from an older connected account): fall back to find-or-create below
+        console.warn('Stored stripe_price_id not usable, falling back:', e.message);
+      }
+    }
+
     // Create or retrieve Stripe product
     let product;
-    try {
+    if (!stripePrice) try {
       // Try to retrieve existing product by metadata (from connected account)
       const products = await stripe.products.list(
         {
@@ -68,8 +108,7 @@ export default async function handler(req, res) {
     }
 
     // Create or retrieve price
-    let stripePrice;
-    try {
+    if (!stripePrice) try {
       const prices = await stripe.prices.list(
         {
           product: product.id,

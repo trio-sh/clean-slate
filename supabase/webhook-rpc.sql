@@ -1,9 +1,17 @@
--- Stripe webhook -> database bridge that works with the PUBLISHABLE (anon) key.
--- Run once in Supabase Dashboard -> SQL Editor (project pdscrspxpvdghsabyckb).
--- Every function checks a shared secret (stored here only as a SHA-256 hash; the
--- real value lives in Vercel as WEBHOOK_DB_SECRET), so the public anon key alone
--- cannot be used to mark orders paid or create subscriptions.
--- Re-running is safe. To rotate: change the hash below and update WEBHOOK_DB_SECRET.
+-- Stripe webhook + plan sync -> database bridge that works with the PUBLISHABLE (anon) key.
+-- Run in Supabase Dashboard -> SQL Editor (project pdscrspxpvdghsabyckb). Safe to re-run.
+-- Every function checks a shared secret (stored here only as a SHA-256 hash; the real
+-- value lives in Vercel as WEBHOOK_DB_SECRET), so the public anon key alone cannot mark
+-- orders paid, activate subscriptions or change plans.
+-- Rotate: change the hash below and update WEBHOOK_DB_SECRET in Vercel.
+--
+-- Matches the live schema:
+--   orders(id, payment_status, updated_at, ...)
+--   customer_subscriptions(id, user_id, plan_id, start_date, end_date, pounds_remaining,
+--                          auto_renew, status, stripe_subscription_id, stripe_customer_id,
+--                          stripe_session_id, created_at, updated_at)
+--   subscription_plans(id, name, slug, description, price, pounds_included, validity_days,
+--                      billing_interval, stripe_product_id, stripe_price_id, features, is_active, ...)
 
 create schema if not exists private;
 revoke all on schema private from public, anon, authenticated;
@@ -33,7 +41,7 @@ begin
 end;
 $$;
 
--- Update an order's payment fields. p_patch keys: payment_status, stripe_session_id, stripe_payment_intent_id
+-- Orders: only payment_status exists to update. p_patch keys: payment_status
 create or replace function public.webhook_update_order(p_secret text, p_order_id text, p_patch jsonb)
 returns void
 language plpgsql
@@ -43,49 +51,151 @@ as $$
 begin
   perform private.check_webhook_secret(p_secret);
   update public.orders
-     set payment_status          = coalesce(p_patch->>'payment_status', payment_status),
-         stripe_session_id       = coalesce(p_patch->>'stripe_session_id', stripe_session_id),
-         stripe_payment_intent_id = coalesce(p_patch->>'stripe_payment_intent_id', stripe_payment_intent_id),
-         updated_at              = now()
+     set payment_status = coalesce(p_patch->>'payment_status', payment_status),
+         updated_at     = now()
    where id::text = p_order_id;
 end;
 $$;
 
--- Update (or, if new and fully identified, create) a customer subscription.
--- p_row keys: stripe_subscription_id (required), status, current_period_start,
--- current_period_end, cancelled_at, and for new rows customer_id, plan_id, stripe_customer_id.
+-- Subscriptions. p_row keys:
+--   stripe_subscription_id (required)
+--   status                 ('active' | 'past_due' | 'cancelled' | 'pending_payment' | 'expired')
+--   period_start, period_end   ISO timestamps from Stripe -> start_date / end_date
+--   user_id, plan_id, stripe_customer_id, stripe_session_id   (on first checkout)
+--   reset_pounds           true on a renewal -> pounds_remaining = plan.pounds_included
+-- Flow: update by stripe_subscription_id; else claim the newest pending_payment row the app
+-- created for this user+plan; else insert a new row.
 create or replace function public.webhook_upsert_subscription(p_secret text, p_row jsonb)
 returns void
 language plpgsql
 security definer
 set search_path = public, private
 as $$
+declare
+  v_sub   text := p_row->>'stripe_subscription_id';
+  v_pid   uuid;
+  v_reset boolean := coalesce((p_row->>'reset_pounds')::boolean, false);
+  v_pounds int;
+  v_id    uuid;
 begin
   perform private.check_webhook_secret(p_secret);
-  if p_row->>'stripe_subscription_id' is null then
-    raise exception 'stripe_subscription_id required';
+  if v_sub is null then raise exception 'stripe_subscription_id required'; end if;
+
+  -- 1) known subscription: status / period / renewal
+  update public.customer_subscriptions cs
+     set status       = coalesce(p_row->>'status', cs.status),
+         start_date   = coalesce((p_row->>'period_start')::timestamptz::date, cs.start_date),
+         end_date     = coalesce((p_row->>'period_end')::timestamptz::date, cs.end_date),
+         stripe_customer_id = coalesce(p_row->>'stripe_customer_id', cs.stripe_customer_id),
+         pounds_remaining = case when v_reset
+              then coalesce((select sp.pounds_included from public.subscription_plans sp where sp.id = cs.plan_id), cs.pounds_remaining)
+              else cs.pounds_remaining end,
+         updated_at   = now()
+   where cs.stripe_subscription_id = v_sub;
+  if found then return; end if;
+
+  if p_row->>'user_id' is null or p_row->>'plan_id' is null then return; end if;
+  v_pid := (p_row->>'plan_id')::uuid;
+  select sp.pounds_included into v_pounds from public.subscription_plans sp where sp.id = v_pid;
+
+  -- 2) first checkout: claim the pending row the app created before redirecting to Stripe
+  select cs.id into v_id
+    from public.customer_subscriptions cs
+   where cs.user_id::text = p_row->>'user_id'
+     and cs.plan_id = v_pid
+     and cs.status = 'pending_payment'
+   order by cs.created_at desc
+   limit 1;
+
+  if v_id is not null then
+    update public.customer_subscriptions cs
+       set stripe_subscription_id = v_sub,
+           stripe_customer_id = p_row->>'stripe_customer_id',
+           stripe_session_id  = p_row->>'stripe_session_id',
+           status      = coalesce(p_row->>'status', 'active'),
+           start_date  = coalesce((p_row->>'period_start')::timestamptz::date, cs.start_date),
+           end_date    = coalesce((p_row->>'period_end')::timestamptz::date, cs.end_date),
+           pounds_remaining = coalesce(v_pounds, cs.pounds_remaining),
+           auto_renew  = true,
+           updated_at  = now()
+     where cs.id = v_id;
+    return;
   end if;
 
-  update public.customer_subscriptions
-     set status               = coalesce(p_row->>'status', status),
-         current_period_start = coalesce((p_row->>'current_period_start')::timestamptz, current_period_start),
-         current_period_end   = coalesce((p_row->>'current_period_end')::timestamptz, current_period_end),
-         cancelled_at         = coalesce((p_row->>'cancelled_at')::timestamptz, cancelled_at),
-         updated_at           = now()
-   where stripe_subscription_id = p_row->>'stripe_subscription_id';
-
-  if not found and p_row->>'customer_id' is not null and p_row->>'plan_id' is not null then
-    insert into public.customer_subscriptions
-    select * from jsonb_populate_record(
-      null::public.customer_subscriptions,
-      p_row || jsonb_build_object('id', gen_random_uuid(), 'created_at', now(), 'updated_at', now())
-    );
-  end if;
+  -- 3) nothing pending (e.g. created from Stripe directly): insert
+  insert into public.customer_subscriptions
+  select * from jsonb_populate_record(
+    null::public.customer_subscriptions,
+    jsonb_build_object(
+      'id', gen_random_uuid(),
+      'user_id', p_row->>'user_id',
+      'plan_id', p_row->>'plan_id',
+      'start_date', (p_row->>'period_start')::timestamptz::date,
+      'end_date', (p_row->>'period_end')::timestamptz::date,
+      'pounds_remaining', coalesce(v_pounds, 0),
+      'status', coalesce(p_row->>'status', 'active'),
+      'auto_renew', true,
+      'stripe_subscription_id', v_sub,
+      'stripe_customer_id', p_row->>'stripe_customer_id',
+      'stripe_session_id', p_row->>'stripe_session_id',
+      'created_at', now(),
+      'updated_at', now()
+    )
+  );
 end;
 $$;
 
--- Only the webhook functions are callable with the public key; the check function stays private.
+-- Plan sync from Stripe. Stripe owns billing only (name, price, interval, ids, active).
+-- Features / pounds / validity are owned by the database + code catalog, so an update
+-- never touches them, unless p_plan.reseed is true (explicit "push catalog to DB").
+create or replace function public.admin_sync_plan(p_secret text, p_plan jsonb)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, private
+as $$
+declare
+  v_id uuid;
+begin
+  perform private.check_webhook_secret(p_secret);
+  if p_plan->>'stripe_product_id' is null then raise exception 'stripe_product_id required'; end if;
+
+  select sp.id into v_id from public.subscription_plans sp
+   where sp.stripe_product_id = p_plan->>'stripe_product_id';
+
+  if v_id is not null then
+    update public.subscription_plans sp
+       set name        = coalesce(p_plan->>'name', sp.name),
+           description = coalesce(p_plan->>'description', sp.description),
+           price       = coalesce((p_plan->>'price')::numeric, sp.price),
+           billing_interval = coalesce(p_plan->>'billing_interval', sp.billing_interval),
+           stripe_price_id  = coalesce(p_plan->>'stripe_price_id', sp.stripe_price_id),
+           is_active   = coalesce((p_plan->>'is_active')::boolean, sp.is_active),
+           pounds_included = case when coalesce((p_plan->>'reseed')::boolean, false)
+                                  then coalesce((p_plan->>'pounds_included')::int, sp.pounds_included) else sp.pounds_included end,
+           validity_days   = case when coalesce((p_plan->>'reseed')::boolean, false)
+                                  then coalesce((p_plan->>'validity_days')::int, sp.validity_days) else sp.validity_days end,
+           features        = case when coalesce((p_plan->>'reseed')::boolean, false)
+                                  then coalesce(p_plan->'features', sp.features) else sp.features end,
+           updated_at  = now()
+     where sp.id = v_id;
+    return jsonb_build_object('action', 'updated', 'id', v_id);
+  end if;
+
+  v_id := gen_random_uuid();
+  insert into public.subscription_plans
+  select * from jsonb_populate_record(
+    null::public.subscription_plans,
+    (p_plan - 'reseed') || jsonb_build_object('id', v_id, 'created_at', now(), 'updated_at', now())
+  );
+  return jsonb_build_object('action', 'created', 'id', v_id);
+end;
+$$;
+
+-- Only these functions are callable with the public key; the check function stays private.
 revoke all on function public.webhook_update_order(text, text, jsonb) from public;
 revoke all on function public.webhook_upsert_subscription(text, jsonb) from public;
+revoke all on function public.admin_sync_plan(text, jsonb) from public;
 grant execute on function public.webhook_update_order(text, text, jsonb) to anon, authenticated;
 grant execute on function public.webhook_upsert_subscription(text, jsonb) to anon, authenticated;
+grant execute on function public.admin_sync_plan(text, jsonb) to anon, authenticated;
