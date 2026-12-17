@@ -3,12 +3,26 @@ import Stripe from 'stripe';
 import { createClient } from '@supabase/supabase-js';
 
 const stripe = new Stripe(process.env.STRIPE_PLATFORM_SECRET_KEY);
-// Server-side only: the service role key bypasses RLS so the webhook can write.
-// Never expose it with a VITE_ prefix.
+
+// Uses the PUBLISHABLE (anon) key. All writes go through guarded Postgres
+// functions (see supabase/webhook-rpc.sql) that require WEBHOOK_DB_SECRET,
+// so no service role key is needed.
 const supabase = createClient(
   process.env.VITE_SUPABASE_URL,
-  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY
+  process.env.VITE_SUPABASE_ANON_KEY
 );
+
+async function rpc(fn, args) {
+  const secret = process.env.WEBHOOK_DB_SECRET;
+  if (!secret) throw new Error('WEBHOOK_DB_SECRET is not set');
+  const { error } = await supabase.rpc(fn, { p_secret: secret, ...args });
+  if (error) throw new Error(`${fn} failed: ${error.message}`);
+}
+
+const updateOrder = (orderId, patch) =>
+  rpc('webhook_update_order', { p_order_id: String(orderId), p_patch: patch });
+
+const upsertSubscription = (row) => rpc('webhook_upsert_subscription', { p_row: row });
 
 // Payments run on Amani's connected account; Connect events carry event.account
 function stripeOpts(event) {
@@ -67,46 +81,34 @@ export default async function handler(req, res) {
   // Handle the event
   try {
     switch (event.type) {
-      case 'checkout.session.completed': {
-        const session = event.data.object;
-        await handleCheckoutCompleted(session, stripeOpts(event));
+      case 'checkout.session.completed':
+        await handleCheckoutCompleted(event.data.object, stripeOpts(event));
         break;
-      }
 
-      case 'payment_intent.succeeded': {
-        const paymentIntent = event.data.object;
-        await handlePaymentSucceeded(paymentIntent);
+      case 'payment_intent.succeeded':
+        await handlePaymentSucceeded(event.data.object);
         break;
-      }
 
-      case 'payment_intent.payment_failed': {
-        const paymentIntent = event.data.object;
-        await handlePaymentFailed(paymentIntent);
+      case 'payment_intent.payment_failed':
+        await handlePaymentFailed(event.data.object);
         break;
-      }
 
       case 'customer.subscription.created':
-      case 'customer.subscription.updated': {
-        const subscription = event.data.object;
-        await handleSubscriptionUpdate(subscription);
+      case 'customer.subscription.updated':
+        await handleSubscriptionUpdate(event.data.object);
         break;
-      }
 
-      case 'customer.subscription.deleted': {
-        const subscription = event.data.object;
-        await handleSubscriptionCancelled(subscription);
+      case 'customer.subscription.deleted':
+        await handleSubscriptionCancelled(event.data.object);
         break;
-      }
 
-      case 'invoice.paid': {
+      case 'invoice.paid':
         await handleInvoicePaid(event.data.object, stripeOpts(event));
         break;
-      }
 
-      case 'invoice.payment_failed': {
+      case 'invoice.payment_failed':
         await handleInvoiceFailed(event.data.object);
         break;
-      }
 
       default:
         console.log(`Unhandled event type ${event.type}`);
@@ -126,45 +128,25 @@ async function handleCheckoutCompleted(session, opts) {
   const planId = session.metadata?.plan_id;
 
   if (orderId) {
-    // Update order payment status
-    await supabase
-      .from('orders')
-      .update({
-        payment_status: 'paid',
-        stripe_session_id: session.id,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', orderId);
+    await updateOrder(orderId, {
+      payment_status: 'paid',
+      stripe_session_id: session.id,
+    });
   }
 
   if (planId && session.subscription) {
     const customerId = session.metadata?.customer_id;
     if (customerId) {
-      // Use the real billing period (annual plans are 1 year, not 30 days)
+      // Real billing period (annual plans are 1 year, not 30 days)
       const sub = await stripe.subscriptions.retrieve(session.subscription, {}, opts);
-      const row = {
+      await upsertSubscription({
         customer_id: customerId,
         plan_id: planId,
         stripe_subscription_id: session.subscription,
         stripe_customer_id: session.customer,
         status: sub.status,
         ...periodOf(sub),
-        updated_at: new Date().toISOString(),
-      };
-      const { data: existing } = await supabase
-        .from('customer_subscriptions')
-        .select('id')
-        .eq('stripe_subscription_id', session.subscription)
-        .maybeSingle();
-      if (existing) {
-        await supabase.from('customer_subscriptions').update(row).eq('id', existing.id);
-      } else {
-        await supabase.from('customer_subscriptions').insert({
-          id: crypto.randomUUID(),
-          ...row,
-          created_at: new Date().toISOString(),
-        });
-      }
+      });
     }
   }
 }
@@ -174,14 +156,10 @@ async function handlePaymentSucceeded(paymentIntent) {
 
   const orderId = paymentIntent.metadata?.order_id;
   if (orderId) {
-    await supabase
-      .from('orders')
-      .update({
-        payment_status: 'paid',
-        stripe_payment_intent_id: paymentIntent.id,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', orderId);
+    await updateOrder(orderId, {
+      payment_status: 'paid',
+      stripe_payment_intent_id: paymentIntent.id,
+    });
   }
 }
 
@@ -190,41 +168,28 @@ async function handlePaymentFailed(paymentIntent) {
 
   const orderId = paymentIntent.metadata?.order_id;
   if (orderId) {
-    await supabase
-      .from('orders')
-      .update({
-        payment_status: 'failed',
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', orderId);
+    await updateOrder(orderId, { payment_status: 'failed' });
   }
 }
 
 async function handleSubscriptionUpdate(subscription) {
   console.log('Subscription updated:', subscription.id);
 
-  // Update subscription in database
-  await supabase
-    .from('customer_subscriptions')
-    .update({
-      status: subscription.status,
-      ...periodOf(subscription),
-      updated_at: new Date().toISOString(),
-    })
-    .eq('stripe_subscription_id', subscription.id);
+  await upsertSubscription({
+    stripe_subscription_id: subscription.id,
+    status: subscription.status,
+    ...periodOf(subscription),
+  });
 }
 
 async function handleSubscriptionCancelled(subscription) {
   console.log('Subscription cancelled:', subscription.id);
 
-  await supabase
-    .from('customer_subscriptions')
-    .update({
-      status: 'cancelled',
-      cancelled_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    })
-    .eq('stripe_subscription_id', subscription.id);
+  await upsertSubscription({
+    stripe_subscription_id: subscription.id,
+    status: 'cancelled',
+    cancelled_at: new Date().toISOString(),
+  });
 }
 
 // Renewals: extend the period when an invoice is paid (key for annual plans)
@@ -232,17 +197,15 @@ async function handleInvoicePaid(invoice, opts) {
   const subId = invoice.subscription || invoice.parent?.subscription_details?.subscription;
   if (!subId) return;
   const sub = await stripe.subscriptions.retrieve(subId, {}, opts);
-  await supabase
-    .from('customer_subscriptions')
-    .update({ status: sub.status, ...periodOf(sub), updated_at: new Date().toISOString() })
-    .eq('stripe_subscription_id', subId);
+  await upsertSubscription({
+    stripe_subscription_id: subId,
+    status: sub.status,
+    ...periodOf(sub),
+  });
 }
 
 async function handleInvoiceFailed(invoice) {
   const subId = invoice.subscription || invoice.parent?.subscription_details?.subscription;
   if (!subId) return;
-  await supabase
-    .from('customer_subscriptions')
-    .update({ status: 'past_due', updated_at: new Date().toISOString() })
-    .eq('stripe_subscription_id', subId);
+  await upsertSubscription({ stripe_subscription_id: subId, status: 'past_due' });
 }
