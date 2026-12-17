@@ -19,6 +19,24 @@ async function rpc(fn, args) {
   if (error) throw new Error(`${fn} failed: ${error.message}`);
 }
 
+// Stripe subscription status -> the status values the app uses
+function appStatus(stripeStatus) {
+  switch (stripeStatus) {
+    case 'active':
+    case 'trialing':
+      return 'active';
+    case 'past_due':
+    case 'unpaid':
+      return 'past_due';
+    case 'canceled':
+      return 'cancelled';
+    case 'incomplete_expired':
+      return 'expired';
+    default:
+      return 'pending_payment';
+  }
+}
+
 const updateOrder = (orderId, patch) =>
   rpc('webhook_update_order', { p_order_id: String(orderId), p_patch: patch });
 
@@ -29,13 +47,14 @@ function stripeOpts(event) {
   return { stripeAccount: event.account || process.env.STRIPE_CONNECTED_ACCOUNT_ID };
 }
 
+// Maps to customer_subscriptions.start_date / end_date inside the DB function
 function periodOf(sub) {
   const item = sub.items?.data?.[0];
   const start = sub.current_period_start ?? item?.current_period_start;
   const end = sub.current_period_end ?? item?.current_period_end;
   return {
-    current_period_start: start ? new Date(start * 1000).toISOString() : null,
-    current_period_end: end ? new Date(end * 1000).toISOString() : null,
+    period_start: start ? new Date(start * 1000).toISOString() : null,
+    period_end: end ? new Date(end * 1000).toISOString() : null,
   };
 }
 
@@ -128,23 +147,21 @@ async function handleCheckoutCompleted(session, opts) {
   const planId = session.metadata?.plan_id;
 
   if (orderId) {
-    await updateOrder(orderId, {
-      payment_status: 'paid',
-      stripe_session_id: session.id,
-    });
+    await updateOrder(orderId, { payment_status: 'paid' });
   }
 
   if (planId && session.subscription) {
-    const customerId = session.metadata?.customer_id;
-    if (customerId) {
-      // Real billing period (annual plans are 1 year, not 30 days)
+    // metadata.customer_id is the app user's id (see create-subscription-checkout)
+    const userId = session.metadata?.customer_id;
+    if (userId) {
       const sub = await stripe.subscriptions.retrieve(session.subscription, {}, opts);
       await upsertSubscription({
-        customer_id: customerId,
+        user_id: userId,
         plan_id: planId,
         stripe_subscription_id: session.subscription,
         stripe_customer_id: session.customer,
-        status: sub.status,
+        stripe_session_id: session.id,
+        status: appStatus(sub.status),
         ...periodOf(sub),
       });
     }
@@ -156,10 +173,7 @@ async function handlePaymentSucceeded(paymentIntent) {
 
   const orderId = paymentIntent.metadata?.order_id;
   if (orderId) {
-    await updateOrder(orderId, {
-      payment_status: 'paid',
-      stripe_payment_intent_id: paymentIntent.id,
-    });
+    await updateOrder(orderId, { payment_status: 'paid' });
   }
 }
 
@@ -177,7 +191,7 @@ async function handleSubscriptionUpdate(subscription) {
 
   await upsertSubscription({
     stripe_subscription_id: subscription.id,
-    status: subscription.status,
+    status: appStatus(subscription.status),
     ...periodOf(subscription),
   });
 }
@@ -188,19 +202,20 @@ async function handleSubscriptionCancelled(subscription) {
   await upsertSubscription({
     stripe_subscription_id: subscription.id,
     status: 'cancelled',
-    cancelled_at: new Date().toISOString(),
   });
 }
 
-// Renewals: extend the period when an invoice is paid (key for annual plans)
+// Renewals: extend the period and refill the allowance when a renewal invoice is paid
 async function handleInvoicePaid(invoice, opts) {
   const subId = invoice.subscription || invoice.parent?.subscription_details?.subscription;
   if (!subId) return;
   const sub = await stripe.subscriptions.retrieve(subId, {}, opts);
   await upsertSubscription({
     stripe_subscription_id: subId,
-    status: sub.status,
+    status: appStatus(sub.status),
     ...periodOf(sub),
+    // First invoice (subscription_create) is already handled at checkout; only renewals refill
+    reset_pounds: invoice.billing_reason === 'subscription_cycle',
   });
 }
 
