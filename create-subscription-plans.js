@@ -1,8 +1,12 @@
 // Create Amani Cleaners Subscription Plans in Stripe
 import Stripe from 'stripe';
 
-const stripe = new Stripe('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');
-const CONNECTED_ACCOUNT = 'acct_1T7c8PKYMGRtjFRG';
+const CONNECTED_ACCOUNT = process.env.STRIPE_CONNECTED_ACCOUNT_ID;
+if (!process.env.STRIPE_PLATFORM_SECRET_KEY || !CONNECTED_ACCOUNT) {
+  console.error('Missing STRIPE_PLATFORM_SECRET_KEY or STRIPE_CONNECTED_ACCOUNT_ID. Export them in your shell first (never hardcode keys).');
+  process.exit(1);
+}
+const stripe = new Stripe(process.env.STRIPE_PLATFORM_SECRET_KEY);
 
 const plans = [
   {

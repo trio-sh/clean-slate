@@ -1,7 +1,12 @@
 // Setup Amani Cleaners with Stripe Connect
 import Stripe from 'stripe';
 
-const PLATFORM_SECRET_KEY = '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';
+const PLATFORM_SECRET_KEY = process.env.STRIPE_PLATFORM_SECRET_KEY;
+if (!process.env.STRIPE_PLATFORM_SECRET_KEY) {
+  console.error('Missing STRIPE_PLATFORM_SECRET_KEY. Export it in your shell first (never hardcode keys).');
+  process.exit(1);
+}
+
 const AMANI_EMAIL = 'amaniscleaners@gmail.com';
 
 const stripe = new Stripe(PLATFORM_SECRET_KEY);
@@ -75,8 +80,8 @@ async function setup() {
 
     console.log('📋 Add these to your .env file:\n');
     console.log('# Stripe Connect Configuration');
-    console.log(`STRIPE_PLATFORM_SECRET_KEY="${PLATFORM_SECRET_KEY}"`);
-    console.log(`VITE_STRIPE_PUBLISHABLE_KEY="pk_live_51S5AIW3G7U0M1bp1lsnKvB8AX86PtV5lVwyn1grfAvVmdDx8miCY4WbMEXLS9UoCq7wLyMUiW9MlFZSlVl17zVmL00AQXvW8Oe"`);
+    console.log('STRIPE_PLATFORM_SECRET_KEY="<your secret key from the Stripe dashboard>"');
+    console.log('VITE_STRIPE_PUBLISHABLE_KEY="<your publishable key from the Stripe dashboard>"');
     console.log(`STRIPE_CONNECTED_ACCOUNT_ID="${connectedAccount.id}"`);
     console.log('STRIPE_PLATFORM_FEE_PERCENT="1"');
     console.log('STRIPE_PLATFORM_FEE_FIXED="0"\n');
