@@ -1,6 +1,10 @@
 // Vercel Serverless Function for Stripe Webhook Handling
 import Stripe from 'stripe';
 import { createClient } from '@supabase/supabase-js';
+import nodemailer from 'nodemailer';
+
+// Who gets told when a customer pays (hard-coded; override-free on purpose)
+const OWNER_NOTIFY_EMAIL = 'amaniscleaners@gmail.com';
 
 const stripe = new Stripe(process.env.STRIPE_PLATFORM_SECRET_KEY);
 
@@ -140,11 +144,56 @@ export default async function handler(req, res) {
   }
 }
 
+// Emails the owner when a customer actually pays. Never throws: a mail problem
+// must not make Stripe retry the webhook.
+async function notifyOwnerOfPayment(session) {
+  try {
+    const pass = process.env.SMTP_PASSWORD;
+    if (!pass) {
+      console.error('Payment notification skipped: SMTP_PASSWORD is not set');
+      return;
+    }
+    if (session.payment_status && session.payment_status !== 'paid') return;
+
+    const user = process.env.SMTP_USER || OWNER_NOTIFY_EMAIL;
+    const amount = ((session.amount_total || 0) / 100).toFixed(2);
+    const currency = (session.currency || 'cad').toUpperCase();
+    const isSub = session.mode === 'subscription';
+    const orderId = session.metadata?.order_id;
+    const name = session.customer_details?.name || session.metadata?.customer_name || 'Customer';
+    const email = session.customer_details?.email || session.customer_email || '-';
+    const what = isSub ? 'Subscription' : orderId ? `Order ${orderId}` : 'Payment';
+
+    const transporter = nodemailer.createTransport({
+      host: process.env.SMTP_HOST || 'smtp.gmail.com',
+      port: parseInt(process.env.SMTP_PORT || '587', 10),
+      secure: parseInt(process.env.SMTP_PORT || '587', 10) === 465,
+      auth: { user, pass },
+    });
+
+    await transporter.sendMail({
+      from: `"${process.env.SMTP_FROM_NAME || "Amani's Cleaners"}" <${process.env.SMTP_FROM_EMAIL || 'info@amanicleaners.com'}>`,
+      to: OWNER_NOTIFY_EMAIL,
+      subject: `💰 Payment received: $${amount} ${currency} - ${what}`,
+      html: `<h2>Payment received</h2>
+        <p><b>${what}</b></p>
+        <p>Amount: <b>$${amount} ${currency}</b></p>
+        <p>Customer: ${name} (${email})</p>
+        <p>Stripe session: ${session.id}</p>`,
+      envelope: { from: user, to: OWNER_NOTIFY_EMAIL },
+    });
+  } catch (err) {
+    console.error('Payment notification email failed:', err.message);
+  }
+}
+
 async function handleCheckoutCompleted(session, opts) {
   console.log('Checkout completed:', session.id);
 
   const orderId = session.metadata?.order_id;
   const planId = session.metadata?.plan_id;
+
+  await notifyOwnerOfPayment(session);
 
   if (orderId) {
     await updateOrder(orderId, { payment_status: 'paid' });

@@ -3,6 +3,9 @@ import Stripe from 'stripe';
 import { createClient } from '@supabase/supabase-js';
 
 const stripe = new Stripe(process.env.STRIPE_PLATFORM_SECRET_KEY);
+
+// Platform commission, hard-coded on purpose (do not read from env vars).
+const PLATFORM_FEE_PERCENT = 0;
 const supabase = createClient(
   process.env.VITE_SUPABASE_URL,
   process.env.VITE_SUPABASE_ANON_KEY
@@ -151,8 +154,8 @@ export default async function handler(req, res) {
       throw error;
     }
 
-    // Calculate platform fee percentage
-    const feePercent = parseFloat(process.env.STRIPE_PLATFORM_FEE_PERCENT) || 0;
+    // Platform commission is hard-coded (no env var). 0 = no fee on Amani's payments.
+    const feePercent = PLATFORM_FEE_PERCENT;
 
     // Create checkout session with Stripe Connect
     const sessionParams = {
@@ -180,7 +183,7 @@ export default async function handler(req, res) {
       },
       // Stripe Connect: Take application fee on recurring payments
       subscription_data: {
-        application_fee_percent: feePercent,
+        ...(feePercent > 0 ? { application_fee_percent: feePercent } : {}),
         metadata: {
           plan_id: planId,
         },

@@ -3,6 +3,10 @@ import Stripe from 'stripe';
 
 const stripe = new Stripe(process.env.STRIPE_PLATFORM_SECRET_KEY);
 
+// Platform commission, hard-coded on purpose (do not read from env vars).
+const PLATFORM_FEE_PERCENT = 0;
+const PLATFORM_FEE_FIXED = 0;
+
 export default async function handler(req, res) {
   // Only allow POST requests
   if (req.method !== 'POST') {
@@ -27,8 +31,9 @@ export default async function handler(req, res) {
     }
 
     // Calculate platform fee (commission)
-    const feePercent = parseFloat(process.env.STRIPE_PLATFORM_FEE_PERCENT) || 0;
-    const feeFixed = parseFloat(process.env.STRIPE_PLATFORM_FEE_FIXED) || 0;
+    // Hard-coded (no env vars). 0 = no commission taken from Amani's payments.
+    const feePercent = PLATFORM_FEE_PERCENT;
+    const feeFixed = PLATFORM_FEE_FIXED;
     const totalAmountInCents = Math.round(amount * 100);
     const applicationFeeAmount = Math.round((amount * feePercent / 100 + feeFixed) * 100); // in cents
 
